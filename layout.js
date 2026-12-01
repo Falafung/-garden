@@ -19,13 +19,13 @@ const TREE_STATES = {
 };
 const LY_TOOLS = [
   ['select', '✋', 'เลือก/ย้าย'], ['tree', '🌳', 'ต้นไม้'], ['main', '━', 'ท่อเมน'], ['sub', '─', 'ท่อแยก'], ['drip', '┄', 'สายน้ำหยด'],
-  ['item:sprinkler', '💧', 'หัวน้ำ'], ['item:valve', '🔘', 'วาล์ว'], ['item:pump', '⚙️', 'ปั๊ม'], ['measure', '📏', 'วัดระยะ'], ['erase', '🧹', 'ลบ'],
+  ['item:sprinkler', '💧', 'หัวน้ำ'], ['item:valve', '🔘', 'วาล์ว'], ['item:pump', '⚙️', 'ปั๊ม'], ['level', '📍', 'จุดระดับ'], ['measure', '📏', 'วัดระยะ'], ['erase', '🧹', 'ลบ'],
 ];
-const EDIT_TOOLS = new Set(['tree', 'main', 'sub', 'drip', 'erase']);
+const EDIT_TOOLS = new Set(['tree', 'main', 'sub', 'drip', 'erase', 'level']);
 const LY = {
   plot: '', tool: 'select', sel: null, draft: null, measure: null, cursor: null,
   snap: true, labels: false, dims: false, views: {}, hist: {}, ptrs: new Map(), down: null, pinch: null,
-  auto: null, msg: '',
+  auto: null, msg: '', elev: true, demBusy: false, surf: null,
 };
 
 // ---------- ข้อมูล ----------
@@ -49,11 +49,11 @@ function getLayout(plotId, create = false) {
     L = { id: 'L' + plotId, plotId, w, h, canopy: Math.min(sp[0], sp[1]) * 0.75, perTree: 1, trees: [], pipes: [], items: [], updatedAt: Date.now() };
     DB.layouts.push(L);
   }
-  if (L) { L.trees ||= []; L.pipes ||= []; L.items ||= []; L.canopy ||= 4; if (L.perTree == null) L.perTree = 1; }
+  if (L) { L.trees ||= []; L.pipes ||= []; L.items ||= []; L.levels ||= []; L.canopy ||= 4; if (L.perTree == null) L.perTree = 1; }
   return L;
 }
 function curLayout() { return getLayout(LY.plot, true); }
-function snapshot(L) { return JSON.stringify({ w: L.w, h: L.h, canopy: L.canopy, perTree: L.perTree, trees: L.trees, pipes: L.pipes, items: L.items }); }
+function snapshot(L) { return JSON.stringify({ w: L.w, h: L.h, canopy: L.canopy, perTree: L.perTree, trees: L.trees, pipes: L.pipes, items: L.items, levels: L.levels || [], geo: L.geo || null, dem: L.dem || null }); }
 function pushHist(L, snap = snapshot(L)) {
   const h = (LY.hist[L.plotId] ||= []);
   h.push(snap); if (h.length > 60) h.shift();
@@ -114,6 +114,133 @@ function summary(L) {
   return { n: L.trees.length, st, pipes, items, sqm, rai: sqm / 1600, spacing: medianSpacing(L.trees), tees: L.pipes.filter(p => p.type !== 'main').length };
 }
 
+// ---------- พิกัด ----------
+const M_PER_DEG = 111320;
+function validLL(lat, lon) {
+  if (!isFinite(lat) || !isFinite(lon)) return null;
+  if (Math.abs(lat) > 90 && Math.abs(lon) <= 90) [lat, lon] = [lon, lat]; // วางสลับลำดับมา
+  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return { lat: +lat.toFixed(7), lon: +lon.toFixed(7) };
+}
+// รองรับ: "13.7563, 100.5018" · ลิงก์ Google Maps (@lat,lon หรือ q=lat,lon) · องศา-ลิปดา-ฟิลิปดา 13°45'22.7"N 100°30'06.5"E
+function parseLatLon(text) {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  const url = s.match(/@(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/) || s.match(/[?&](?:q|ll|query|destination)=(-?\d+(?:\.\d+)?)(?:,|%2C)\s*(-?\d+(?:\.\d+)?)/i);
+  if (url) return validLL(+url[1], +url[2]);
+  const dms = [...s.matchAll(/(\d+(?:\.\d+)?)\s*°\s*(?:(\d+(?:\.\d+)?)\s*['′’]\s*)?(?:(\d+(?:\.\d+)?)\s*(?:["″”]|'')\s*)?([NSEW])?/gi)];
+  if (dms.length >= 2) {
+    const v = dms.slice(0, 2).map(m => { let d = +m[1] + (+m[2] || 0) / 60 + (+m[3] || 0) / 3600; const h = (m[4] || '').toUpperCase(); if (h === 'S' || h === 'W') d = -d; return [d, h]; });
+    let [lat, lon] = [v[0][0], v[1][0]];
+    if (v[0][1] === 'E' || v[0][1] === 'W') [lat, lon] = [lon, lat];
+    return validLL(lat, lon);
+  }
+  const nums = s.match(/-?\d+(?:\.\d+)?/g);
+  return nums && nums.length >= 2 ? validLL(+nums[0], +nums[1]) : null;
+}
+function geoOrigin(L) {
+  const g = L.geo; if (!g) return null;
+  const k = M_PER_DEG * Math.cos(g.lat * Math.PI / 180);
+  return g.anchor === 'nw' ? { lat: g.lat, lon: g.lon, k } : { lat: g.lat + (L.h / 2) / M_PER_DEG, lon: g.lon - (L.w / 2) / k, k };
+}
+// x ไปทางตะวันออก, y ไปทางใต้ (เมตร) → ละติจูด/ลองจิจูด
+function toLatLon(L, x, y) { const o = geoOrigin(L); return o ? { lat: o.lat - y / M_PER_DEG, lon: o.lon + x / o.k } : null; }
+function fromLatLon(L, lat, lon) { const o = geoOrigin(L); return o ? [(lon - o.lon) * o.k, (o.lat - lat) * M_PER_DEG] : null; }
+function fmtLL(ll) { return ll ? `${ll.lat.toFixed(6)}, ${ll.lon.toFixed(6)}` : '-'; }
+function gmaps(ll) { return `https://www.google.com/maps?q=${ll.lat.toFixed(6)},${ll.lon.toFixed(6)}`; }
+
+// ---------- ความสูง ----------
+// แหล่งข้อมูล: จุดที่วัดเอง (ตั้งแต่ 3 จุด) มาก่อน ไม่งั้นใช้ค่าจากดาวเทียม
+function elevSource(L) {
+  const lv = (L.levels || []).filter(l => isFinite(l.z));
+  if (lv.length >= 3) return { kind: 'manual', pts: lv.map(l => [l.x, l.y, +l.z]) };
+  if (L.dem?.pts?.length) return { kind: 'dem', pts: L.dem.pts };
+  return null;
+}
+function idw(pts, x, y) {
+  let sw = 0, sz = 0;
+  for (const [px, py, pz] of pts) {
+    const d2 = (px - x) ** 2 + (py - y) ** 2;
+    if (d2 < 1e-9) return pz;
+    const w = 1 / d2; sw += w; sz += w * pz;
+  }
+  return sw ? sz / sw : null;
+}
+function elevAt(L, x, y) { const src = elevSource(L); return src ? idw(src.pts, x, y) : null; }
+function elevSurface(L) {
+  const src = elevSource(L); if (!src) return null;
+  const key = `${L.id}|${L.w}x${L.h}|${JSON.stringify(src.pts)}`;
+  if (LY.surf?.key === key) return LY.surf;
+  const cs = Math.max(L.w, L.h) / 50, nx = Math.max(2, Math.ceil(L.w / cs) + 1), ny = Math.max(2, Math.ceil(L.h / cs) + 1);
+  const gx = L.w / (nx - 1), gy = L.h / (ny - 1), g = [];
+  let min = Infinity, max = -Infinity;
+  for (let j = 0; j < ny; j++) { const row = []; for (let i = 0; i < nx; i++) { const z = idw(src.pts, i * gx, j * gy); row.push(z); if (z < min) min = z; if (z > max) max = z; } g.push(row); }
+  const plane = fitPlane(src.pts);
+  LY.surf = { key, kind: src.kind, n: src.pts.length, g, nx, ny, gx, gy, min, max, plane };
+  return LY.surf;
+}
+// ระนาบ z = a + b·x + c·y (least squares) → ความลาดและทิศที่ลาดลง
+function fitPlane(pts) {
+  if (pts.length < 3) return null;
+  let n = 0, sx = 0, sy = 0, sz = 0, sxx = 0, syy = 0, sxy = 0, sxz = 0, syz = 0;
+  for (const [x, y, z] of pts) { n++; sx += x; sy += y; sz += z; sxx += x * x; syy += y * y; sxy += x * y; sxz += x * z; syz += y * z; }
+  const A = [[n, sx, sy], [sx, sxx, sxy], [sy, sxy, syy]], B = [sz, sxz, syz];
+  const det = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const D = det(A); if (Math.abs(D) < 1e-9) return null;
+  const col = k => A.map((r, i) => r.map((v, j) => (j === k ? B[i] : v)));
+  const b = det(col(1)) / D, c = det(col(2)) / D;
+  const slope = Math.hypot(b, c) * 100;
+  // ทิศที่ลาดลง: x = ตะวันออก, y = ใต้ → องศาจากทิศเหนือตามเข็มนาฬิกา
+  const bearing = (Math.atan2(-b, c) * 180 / Math.PI + 360) % 360;
+  return { b, c, slope, bearing };
+}
+function contourStep(range) { return [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100].find(v => range / v <= 10) || 100; }
+// marching squares → เส้นชั้นความสูง
+function contourSegs(S, level) {
+  const segs = [], { g, nx, ny, gx, gy } = S;
+  const lerp = (x1, y1, z1, x2, y2, z2) => { const t = (level - z1) / (z2 - z1); return [x1 + (x2 - x1) * t, y1 + (y2 - y1) * t]; };
+  for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const x0 = i * gx, y0 = j * gy, x1 = x0 + gx, y1 = y0 + gy;
+    const a = g[j][i], b = g[j][i + 1], c = g[j + 1][i + 1], d = g[j + 1][i];
+    const pts = [];
+    if ((a < level) !== (b < level)) pts.push(lerp(x0, y0, a, x1, y0, b));
+    if ((b < level) !== (c < level)) pts.push(lerp(x1, y0, b, x1, y1, c));
+    if ((c < level) !== (d < level)) pts.push(lerp(x1, y1, c, x0, y1, d));
+    if ((d < level) !== (a < level)) pts.push(lerp(x0, y1, d, x0, y0, a));
+    if (pts.length >= 2) segs.push([pts[0], pts[1]]);
+    if (pts.length === 4) segs.push([pts[2], pts[3]]);
+  }
+  return segs;
+}
+// สีไล่ระดับสีเดียว (ต่ำ = อ่อน, สูง = เข้ม)
+function elevColor(t) {
+  const lo = [255, 236, 179], hi = [230, 81, 0];
+  return `rgb(${lo.map((v, i) => Math.round(v + (hi[i] - v) * Math.min(1, Math.max(0, t)))).join(',')})`;
+}
+function lyElevLayer(L, fs) {
+  const S = elevSurface(L); if (!S || !LY.elev) return '';
+  const range = S.max - S.min;
+  let s = '<g pointer-events="none">';
+  for (let j = 0; j < S.ny - 1; j++) for (let i = 0; i < S.nx - 1; i++) {
+    const z = (S.g[j][i] + S.g[j][i + 1] + S.g[j + 1][i] + S.g[j + 1][i + 1]) / 4;
+    s += `<rect x="${(i * S.gx).toFixed(3)}" y="${(j * S.gy).toFixed(3)}" width="${(S.gx + 0.02).toFixed(3)}" height="${(S.gy + 0.02).toFixed(3)}" fill="${elevColor(range > 1e-6 ? (z - S.min) / range : 0.5)}" fill-opacity=".32"/>`;
+  }
+  if (range >= 0.05) {
+    const step = contourStep(range);
+    for (let lv = Math.ceil(S.min / step) * step; lv <= S.max + 1e-9; lv += step) {
+      const segs = contourSegs(S, lv); if (!segs.length) continue;
+      s += `<path d="${segs.map(([a, b]) => `M${a[0].toFixed(2)} ${a[1].toFixed(2)}L${b[0].toFixed(2)} ${b[1].toFixed(2)}`).join('')}" fill="none" stroke="#ffe0b2" stroke-width="1.3" vector-effect="non-scaling-stroke"/>`;
+      const m = segs[Math.floor(segs.length / 2)][0];
+      s += `<text x="${m[0].toFixed(2)}" y="${m[1].toFixed(2)}" font-size="${fs * 0.6}" fill="#ffe0b2" stroke="#0b3a6e" stroke-width="3" paint-order="stroke" vector-effect="non-scaling-stroke" text-anchor="middle" dominant-baseline="central" font-family="Sarabun, sans-serif">${fmtNum(lv, step < 1 ? 2 : 0)}</text>`;
+    }
+  }
+  return s + '</g>';
+}
+function elevStats(L) {
+  const S = elevSurface(L); if (!S) return null;
+  return { kind: S.kind, n: S.n, min: S.min, max: S.max, diff: S.max - S.min, plane: S.plane };
+}
+
 // ---------- วาด SVG ----------
 function textSize(L) { return Math.min(3, Math.max(0.45, Math.max(L.w, L.h) / 45)); }
 function gridStep(L) { const m = Math.max(L.w, L.h); return m <= 80 ? 1 : m <= 300 ? 5 : 10; }
@@ -144,6 +271,7 @@ function lyBody(L, { editor = false } = {}) {
   const sc = niceScale(L), sy = h + fs * 2.2;
   s += `<g ${font}><rect x="0" y="${sy}" width="${sc / 2}" height="${fs * 0.45}" fill="#ffffff"/><rect x="${sc / 2}" y="${sy}" width="${sc / 2}" height="${fs * 0.45}" fill="none" stroke="#ffffff" stroke-width="1" ${ns}/>
     <text x="0" y="${sy + fs * 1.6}" font-size="${fs * 0.85}" fill="#ffffff">0</text><text x="${sc}" y="${sy + fs * 1.6}" font-size="${fs * 0.85}" fill="#ffffff" text-anchor="middle">${sc} ม.</text></g>`;
+  s += lyElevLayer(L, fs);
   // ท่อ
   for (const p of L.pipes) {
     const T = PIPE_TYPES[p.type] || PIPE_TYPES.sub;
@@ -160,6 +288,11 @@ function lyBody(L, { editor = false } = {}) {
   for (const it of L.items) {
     const T = ITEM_TYPES[it.type] || ITEM_TYPES.valve, r = fs * 0.85;
     s += `<g data-k="item" data-id="${it.id}" transform="translate(${it.x} ${it.y})"><circle r="${r}" fill="#0d47a1" stroke="#ffffff" stroke-width="1.5" ${ns}/><text font-size="${r * 1.15}" text-anchor="middle" dominant-baseline="central">${T.icon}</text>${it.label ? `<text y="${r + fs * 0.9}" font-size="${fs * 0.75}" fill="#ffffff" text-anchor="middle" ${font}>${esc(it.label)}</text>` : ''}</g>`;
+  }
+  // จุดระดับที่วัดเอง
+  for (const lv of L.levels || []) {
+    const r = fs * 0.55;
+    s += `<g data-k="level" data-id="${lv.id}" transform="translate(${lv.x} ${lv.y})"><path d="M 0 ${-r * 1.2} L ${r} ${r * 0.6} L ${-r} ${r * 0.6} Z" fill="#ff7043" stroke="#ffffff" stroke-width="1.5" ${ns}/><text x="${r * 1.3}" y="0" font-size="${fs * 0.7}" fill="#ffccbc" stroke="#0b3a6e" stroke-width="3" paint-order="stroke" ${ns} dominant-baseline="central" ${font}>${isFinite(lv.z) ? fmtNum(lv.z, 2) + ' ม.' : '?'}</text></g>`;
   }
   return s;
 }
@@ -187,6 +320,10 @@ function lyOverlay(L) {
       nearestTrees(L.trees, t).forEach(([, o]) => { s += dimLine([t.x, t.y], [o.x, o.y], fs); });
       s += `<circle cx="${t.x}" cy="${t.y}" r="${L.canopy / 2 + fs * 0.25}" fill="none" stroke="#ffeb3b" stroke-width="3" vector-effect="non-scaling-stroke" pointer-events="none"/>`;
     }
+  }
+  if (sel?.k === 'level') {
+    const lv = (L.levels || []).find(x => x.id === sel.id);
+    if (lv) s += `<circle cx="${lv.x}" cy="${lv.y}" r="${fs * 1.1}" fill="none" stroke="#ffeb3b" stroke-width="3" vector-effect="non-scaling-stroke" pointer-events="none"/>`;
   }
   if (sel?.k === 'item') {
     const it = L.items.find(x => x.id === sel.id);
@@ -293,6 +430,7 @@ PAGES.layout = () => {
       <div class="ly-side">
         <div class="card" id="lySel"></div>
         <div class="card" id="lySum"></div>
+        <div class="card" id="lyGeo"></div>
         ${edit ? `<div class="card" id="lyAuto"></div>` : ''}
         <div class="card" id="lySet"></div>
       </div>
@@ -309,7 +447,8 @@ function lyHintText() {
   if (['main', 'sub', 'drip'].includes(t)) return LY.draft?.pts.length ? 'แตะเพื่อเพิ่มจุดหักของท่อ · ดับเบิลคลิก/Enter หรือกด “จบเส้นท่อ”' : `แตะจุดเริ่มต้นของ${PIPE_TYPES[t].label} (ดูดเข้าหาต้นไม้/ปลายท่อเดิมให้อัตโนมัติ)`;
   if (t === 'tree') return 'แตะตรงที่ต้องการปลูกต้นไม้ · ลากพื้นที่ว่างเพื่อเลื่อนผัง';
   if (t.startsWith('item:')) return `แตะเพื่อวาง${ITEM_TYPES[t.slice(5)].label}`;
-  if (t === 'measure') return LY.measure?.length === 1 ? 'แตะจุดที่สอง' : 'แตะสองจุดเพื่อวัดระยะ';
+  if (t === 'measure') return LY.measure?.length === 1 ? 'แตะจุดที่สอง' : 'แตะสองจุดเพื่อวัดระยะ (และต่างระดับ ถ้ามีข้อมูลความสูง)';
+  if (t === 'level') return 'แตะตรงจุดที่วัดความสูงไว้ แล้วใส่ค่าความสูง (ม.) ในแผงรายละเอียด';
   if (t === 'erase') return 'แตะต้นไม้ ท่อ หรืออุปกรณ์ที่ต้องการลบ';
   return 'แตะเพื่อเลือก · ลากต้นไม้/อุปกรณ์เพื่อย้าย · ลากพื้นที่ว่างเพื่อเลื่อน · ล้อเมาส์/จีบนิ้วเพื่อซูม';
 }
@@ -328,9 +467,16 @@ function lyDrawOverlay() {
   if (bar) {
     const d = LY.draft;
     bar.innerHTML = d ? `<span>${PIPE_TYPES[d.type].label}: <b>${fmtNum(pipeLenPts(d.pts), 1)} ม.</b> (${d.pts.length} จุด)</span><button class="btn small primary ro-ok" onclick="lyFinishPipe()">✓ จบเส้นท่อ</button><button class="btn small ro-ok" onclick="LY.draft=null;lyDrawOverlay()">ยกเลิก</button>`
-      : LY.measure?.length === 2 ? `<span>📏 ระยะ: <b>${fmtNum(dist(LY.measure[0], LY.measure[1]), 2)} ม.</b></span><button class="btn small ro-ok" onclick="LY.measure=null;lyDrawOverlay()">ล้าง</button>` : '';
+      : LY.measure?.length === 2 ? `<span>📏 ระยะ: <b>${fmtNum(dist(LY.measure[0], LY.measure[1]), 2)} ม.</b>${measureElev()}</span><button class="btn small ro-ok" onclick="LY.measure=null;lyDrawOverlay()">ล้าง</button>` : '';
     bar.hidden = !bar.innerHTML;
   }
+}
+function measureElev() {
+  const L = getLayout(LY.plot); if (!L) return '';
+  const [a, b] = LY.measure, za = elevAt(L, a[0], a[1]), zb = elevAt(L, b[0], b[1]);
+  if (za == null || zb == null) return '';
+  const d = zb - za, run = dist(a, b);
+  return ` · ต่างระดับ <b>${d >= 0 ? '+' : ''}${fmtNum(d, 2)} ม.</b> (${fmtNum(za, 2)} → ${fmtNum(zb, 2)}${run > 0.5 ? ` · ลาด ${fmtNum(Math.abs(d) / run * 100, 1)}%` : ''})`;
 }
 function pipeLenPts(pts) { let s = 0; for (let i = 1; i < pts.length; i++) s += dist(pts[i - 1], pts[i]); return s; }
 function lyRefresh() { lyDraw(); lyPanels(); }
@@ -341,6 +487,8 @@ function lyPanels() {
   const L = getLayout(LY.plot) || curLayoutView();
   const edit = canEdit();
   const S = summary(L);
+  const geo = document.getElementById('lyGeo');
+  if (geo) geo.innerHTML = lyGeoCard(L, p, edit);
   const set = document.getElementById('lySet');
   if (set) set.innerHTML = `<h3>⚙️ ขนาดแปลงและการแสดงผล</h3>
     <div class="field-row"><label class="field"><span>กว้าง (ม.)</span><input type="number" min="2" step="0.5" value="${L.w}" ${edit ? '' : 'disabled'} onchange="lySetSize(this.value,null)"></label>
@@ -398,7 +546,7 @@ function lySelPanel(L) {
     const t = L.trees.find(x => x.id === sel.id); if (!t) { LY.sel = null; return lySelPanel(L); }
     const nn = nearestTrees(L.trees, t);
     el.innerHTML = `<h3>🌳 ต้นที่ ${esc(t.label || '-')}<button class="icon-btn" onclick="LY.sel=null;lyRefresh()" title="ปิด">✕</button></h3>
-      <p class="small muted" style="margin:0 0 .5rem">ตำแหน่ง ห่างขอบซ้าย ${fmtNum(t.x, 2)} ม. · ห่างขอบบน ${fmtNum(t.y, 2)} ม.</p>
+      <p class="small muted" style="margin:0 0 .5rem">ตำแหน่ง ห่างขอบซ้าย ${fmtNum(t.x, 2)} ม. · ห่างขอบบน ${fmtNum(t.y, 2)} ม.${posExtra(L, t.x, t.y)}</p>
       ${nn.length ? `<p class="small" style="margin:0 0 .5rem">ระยะถึงต้นข้างเคียง: ${nn.map(([d, o]) => `<b>${fmtNum(d, 2)} ม.</b> (${esc(o.label || '-')})`).join(' · ')}</p>` : ''}
       <div class="field-row"><label class="field"><span>หมายเลข</span><input value="${esc(t.label || '')}" ${dis} onchange="lyEditSel('label',this.value)"></label>
         <label class="field"><span>สถานะ</span><select ${dis} onchange="lyEditSel('state',this.value)">${Object.entries(TREE_STATES).map(([k, T]) => `<option value="${k}" ${(t.state || 'ok') === k ? 'selected' : ''}>${T.label}</option>`).join('')}</select></label></div>
@@ -411,10 +559,18 @@ function lySelPanel(L) {
       <div class="field-row"><label class="field"><span>ชนิด</span><select ${dis} onchange="lyEditSel('type',this.value)">${Object.entries(PIPE_TYPES).map(([k, T]) => `<option value="${k}" ${p.type === k ? 'selected' : ''}>${T.label}</option>`).join('')}</select></label>
         <label class="field"><span>ขนาด Ø (มม.)</span><input type="number" min="4" step="1" value="${p.d || PIPE_TYPES[p.type].d}" ${dis} onchange="lyEditSel('d',+this.value)"></label></div>
       ${edit ? `<button class="btn small danger" onclick="lyDeleteSel()">ลบท่อเส้นนี้</button>` : ''}`;
+  } else if (sel.k === 'level') {
+    const lv = (L.levels || []).find(x => x.id === sel.id); if (!lv) { LY.sel = null; return lySelPanel(L); }
+    el.innerHTML = `<h3>📍 จุดระดับ<button class="icon-btn" onclick="LY.sel=null;lyRefresh()" title="ปิด">✕</button></h3>
+      <p class="small muted" style="margin:0 0 .5rem">ตำแหน่ง ${fmtNum(lv.x, 2)}, ${fmtNum(lv.y, 2)} ม.${L.geo ? ` · <a href="${gmaps(toLatLon(L, lv.x, lv.y))}" target="_blank" rel="noopener">${fmtLL(toLatLon(L, lv.x, lv.y))}</a>` : ''}</p>
+      <div class="field-row"><label class="field"><span>ความสูง (ม.)</span><input id="lyLevelZ" type="number" step="0.01" value="${isFinite(lv.z) ? lv.z : ''}" ${dis} onchange="lyEditSel('z',this.value===''?null:+this.value)"></label>
+        <label class="field"><span>ชื่อจุด</span><input value="${esc(lv.label || '')}" ${dis} placeholder="เช่น หมุด A" onchange="lyEditSel('label',this.value)"></label></div>
+      <p class="small muted" style="margin:0 0 .5rem">ใส่ความสูงจากระดับน้ำทะเล หรือค่าต่างระดับเทียบกับจุดอ้างอิงที่ตั้งเป็น 0 ก็ได้ (ความลาดคำนวณถูกทั้งสองแบบ) · ใช้แทนข้อมูลดาวเทียมเมื่อมีตั้งแต่ 3 จุด</p>
+      ${edit ? `<button class="btn small danger" onclick="lyDeleteSel()">ลบจุดนี้</button>` : ''}`;
   } else {
     const it = L.items.find(x => x.id === sel.id); if (!it) { LY.sel = null; return lySelPanel(L); }
     el.innerHTML = `<h3>${ITEM_TYPES[it.type]?.icon || ''} ${ITEM_TYPES[it.type]?.label || ''}<button class="icon-btn" onclick="LY.sel=null;lyRefresh()" title="ปิด">✕</button></h3>
-      <p class="small muted" style="margin:0 0 .5rem">ตำแหน่ง ${fmtNum(it.x, 2)}, ${fmtNum(it.y, 2)} ม.</p>
+      <p class="small muted" style="margin:0 0 .5rem">ตำแหน่ง ${fmtNum(it.x, 2)}, ${fmtNum(it.y, 2)} ม.${posExtra(L, it.x, it.y)}</p>
       <div class="field-row"><label class="field"><span>ชนิด</span><select ${dis} onchange="lyEditSel('type',this.value)">${Object.entries(ITEM_TYPES).map(([k, T]) => `<option value="${k}" ${it.type === k ? 'selected' : ''}>${T.icon} ${T.label}</option>`).join('')}</select></label>
         <label class="field"><span>ชื่อ/ป้าย</span><input value="${esc(it.label || '')}" ${dis} placeholder="เช่น วาล์วโซน 1" onchange="lyEditSel('label',this.value)"></label></div>
       ${edit ? `<button class="btn small danger" onclick="lyDeleteSel()">ลบ</button>` : ''}`;
@@ -422,12 +578,12 @@ function lySelPanel(L) {
 }
 function selObj(L) {
   const s = LY.sel; if (!s) return null;
-  return (s.k === 'tree' ? L.trees : s.k === 'pipe' ? L.pipes : L.items).find(x => x.id === s.id);
+  return (s.k === 'tree' ? L.trees : s.k === 'pipe' ? L.pipes : s.k === 'level' ? L.levels : L.items).find(x => x.id === s.id);
 }
 window.lyEditSel = (field, val) => mutate(L => { const o = selObj(L); if (o) o[field] = typeof val === 'string' ? val.trim() : val; });
 window.lyDeleteSel = () => {
   const s = LY.sel; if (!s) return;
-  mutate(L => { const key = s.k === 'tree' ? 'trees' : s.k === 'pipe' ? 'pipes' : 'items'; L[key] = L[key].filter(x => x.id !== s.id); });
+  mutate(L => { const key = s.k === 'tree' ? 'trees' : s.k === 'pipe' ? 'pipes' : s.k === 'level' ? 'levels' : 'items'; L[key] = L[key].filter(x => x.id !== s.id); });
   LY.sel = null; lyRefresh();
 };
 window.lySetSize = (w, h) => { mutate(L => { if (w != null && +w >= 2) L.w = +w; if (h != null && +h >= 2) L.h = +h; }); lyFit(); };
@@ -482,12 +638,13 @@ window.lyFinishPipe = () => {
 window.lyExportPng = () => {
   const L = getLayout(LY.plot) || curLayoutView(), p = plotById(LY.plot), S = summary(L);
   const fs = textSize(L), v = lyFitView(L, { clientWidth: 1600, clientHeight: 1100 });
-  const W = 2000, H = Math.round(W * v.h / v.w) + 120;
+  const W = 2000, H = Math.round(W * v.h / v.w) + 130;
   const title = `ผังแปลง ${p?.name || ''} — ${fmtNum(L.w, 1)} × ${fmtNum(L.h, 1)} ม. · ${fmtNum(S.n)} ต้น${S.spacing ? ` · ระยะ ~${fmtNum(S.spacing, 1)} ม.` : ''}`;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
     <rect width="${W}" height="${H}" fill="#0b3a6e"/>
     <text x="40" y="70" font-size="40" font-weight="700" fill="#ffffff" font-family="Sarabun, sans-serif">${esc(title)}</text>
-    <svg x="0" y="110" width="${W}" height="${H - 110}" viewBox="${v.x} ${v.y} ${v.w} ${v.h}">${lyDefs(L, 'lyx')}${lyBody(L, { editor: false })}</svg>
+    ${L.geo || elevStats(L) ? `<text x="40" y="104" font-size="24" fill="#cfe3ff" font-family="Sarabun, sans-serif">${esc([L.geo ? `พิกัด${L.geo.anchor === 'nw' ? 'มุมซ้ายบน' : 'กลางแปลง'} ${fmtLL(L.geo)}` : '', elevStats(L) ? `ความสูง ${fmtNum(elevStats(L).min, 1)}–${fmtNum(elevStats(L).max, 1)} ม.${elevStats(L).kind === 'dem' ? ' (ดาวเทียม)' : ' (วัดเอง)'}` : ''].filter(Boolean).join(' · '))}</text>` : ''}
+    <svg x="0" y="120" width="${W}" height="${H - 120}" viewBox="${v.x} ${v.y} ${v.w} ${v.h}">${lyDefs(L, 'lyx')}${lyBody(L, { editor: false })}</svg>
     <text x="${W - 40}" y="${H - 24}" font-size="22" fill="#9fc3ff" text-anchor="end" font-family="Sarabun, sans-serif">สมุดสวน · ${fmtDate(todayStr())}</text></svg>`;
   const img = new Image();
   const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
@@ -505,6 +662,66 @@ window.lyExportPng = () => {
   };
   img.onerror = () => { URL.revokeObjectURL(url); toast('สร้างรูปไม่สำเร็จ'); };
   img.src = url;
+};
+
+// ---------- การ์ดพิกัดและความสูง ----------
+function posExtra(L, x, y) {
+  const z = elevAt(L, x, y), ll = toLatLon(L, x, y);
+  return `${z != null ? ` · ความสูง <b>${fmtNum(z, 2)} ม.</b>` : ''}${ll ? `<br>พิกัด <a href="${gmaps(ll)}" target="_blank" rel="noopener">${fmtLL(ll)}</a>` : ''}`;
+}
+function lyGeoCard(L, p, edit) {
+  const g = L.geo, st = elevStats(L), dis = edit ? '' : 'disabled';
+  const weather = DB.settings.lat != null ? { lat: DB.settings.lat, lon: DB.settings.lon } : null;
+  const srcTxt = st ? (st.kind === 'manual' ? `จุดที่วัดเอง ${st.n} จุด` : `ดาวเทียม (Copernicus DEM ~90 ม.) ${st.n} จุด`) : '';
+  return `<h3>📍 พิกัดและความสูง</h3>
+    <label class="field"><span>พิกัดแปลง (วางจาก Google Maps ได้)</span><input id="lyGeoIn" ${dis} value="${g ? fmtLL(g) : ''}" placeholder="เช่น 13.756331, 100.501765"></label>
+    <div class="row" style="gap:.4rem;margin:-.3rem 0 .5rem">
+      <select id="lyGeoAnchor" ${dis} style="width:auto"><option value="center" ${g?.anchor !== 'nw' ? 'selected' : ''}>เป็นจุดกลางแปลง</option><option value="nw" ${g?.anchor === 'nw' ? 'selected' : ''}>เป็นมุมซ้ายบน (ตะวันตกเฉียงเหนือ)</option></select>
+      ${edit ? `<button class="btn small primary" onclick="lySetGeo()">บันทึกพิกัด</button>` : ''}
+      ${edit && !g && weather ? `<button class="btn small" onclick="document.getElementById('lyGeoIn').value='${weather.lat}, ${weather.lon}'">ใช้ตำแหน่งจากหน้าลมฝน</button>` : ''}
+    </div>
+    ${g ? `<p class="small" style="margin:0 0 .6rem"><a href="${gmaps(g)}" target="_blank" rel="noopener">🗺️ เปิดใน Google Maps</a>${edit ? ` · <a href="#layout" onclick="event.preventDefault();lyClearGeo()">ล้างพิกัด</a>` : ''}</p>` : '<p class="small muted" style="margin:0 0 .6rem">รูปแบบที่ใช้ได้: <code>13.7563, 100.5018</code> · ลิงก์ Google Maps · <code>13°45\'22.7"N 100°30\'06.5"E</code></p>'}
+    ${edit ? `<button class="btn" ${g && !LY.demBusy ? '' : 'disabled'} onclick="lyFetchDem()">⛰️ ${LY.demBusy ? 'กำลังดึงความสูง…' : L.dem ? 'ดึงความสูงจากดาวเทียมใหม่' : 'ดึงความสูงจากดาวเทียม'}</button>` : ''}
+    <p class="small muted" style="margin:.4rem 0 .6rem">ความสูงจากดาวเทียมละเอียดประมาณ 90 ม. บอกระดับและทิศลาดโดยรวมได้ ถ้าต้องการละเอียดในแปลง ใช้เครื่องมือ <b>📍 จุดระดับ</b> ใส่ค่าที่วัดเอง (ตั้งแต่ 3 จุดจะใช้แทนดาวเทียม)${L.dem?.at ? ` · ดึงล่าสุด ${fmtDate(new Date(L.dem.at).toISOString().slice(0, 10))}` : ''}</p>
+    ${st ? `<label class="inline-check small"><input type="checkbox" class="ro-ok" ${LY.elev ? 'checked' : ''} onchange="LY.elev=this.checked;lyDraw()"> แสดงสีความสูงและเส้นชั้นความสูง</label>
+      <div class="ly-elev-legend small"><span>${fmtNum(st.min, 2)} ม.</span><i></i><span>${fmtNum(st.max, 2)} ม.</span></div>
+      <div class="ly-stats" style="margin-top:.5rem"><div><b>${fmtNum(st.min, 1)}</b><span>ต่ำสุด (ม.)</span></div><div><b>${fmtNum(st.max, 1)}</b><span>สูงสุด (ม.)</span></div><div><b>${fmtNum(st.diff, 2)}</b><span>ต่างระดับ (ม.)</span></div></div>
+      <p class="small" style="margin:.5rem 0 0">${st.plane && st.diff >= 0.05 ? `ลาดเฉลี่ย <b>${fmtNum(st.plane.slope, 2)}%</b> · ลาดลงไปทาง<b>ทิศ${windDir(st.plane.bearing)}</b>` : 'พื้นที่เกือบราบ (ต่างระดับน้อยกว่า 5 ซม.)'}</p>
+      <p class="small muted" style="margin:.2rem 0 0">ข้อมูลจาก: ${srcTxt}${st.kind === 'dem' ? ' · ความสูงจากระดับน้ำทะเลปานกลาง' : ''}</p>` : ''}`;
+}
+window.lySetGeo = () => {
+  const ll = parseLatLon(document.getElementById('lyGeoIn')?.value);
+  if (!ll) return toast('อ่านพิกัดไม่ได้ — ลองแบบ 13.7563, 100.5018');
+  const anchor = document.getElementById('lyGeoAnchor')?.value === 'nw' ? 'nw' : 'center';
+  mutate(L => {
+    const moved = L.geo ? Math.hypot((ll.lat - L.geo.lat) * M_PER_DEG, (ll.lon - L.geo.lon) * M_PER_DEG) : 0;
+    L.geo = { lat: ll.lat, lon: ll.lon, anchor };
+    if (moved > 30 && L.dem) L.dem = null; // ย้ายที่ตั้ง → ค่าความสูงเดิมใช้ไม่ได้
+  });
+  toast('บันทึกพิกัดแล้ว');
+};
+window.lyClearGeo = () => { if (confirm('ล้างพิกัดและความสูงจากดาวเทียมของผังนี้? (จุดระดับที่วัดเองยังอยู่)')) mutate(L => { L.geo = null; L.dem = null; }); };
+window.lyFetchDem = async () => {
+  const L = curLayout(); if (!L.geo) return toast('ใส่พิกัดแปลงก่อน');
+  const nx = Math.min(10, Math.max(3, Math.ceil(L.w / 10) + 1)), ny = Math.min(10, Math.max(3, Math.ceil(L.h / 10) + 1));
+  const xy = [];
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) xy.push([lyRound(i * L.w / (nx - 1)), lyRound(j * L.h / (ny - 1))]);
+  const lls = xy.map(([x, y]) => toLatLon(L, x, y));
+  LY.demBusy = true; lyPanels();
+  try {
+    const r = await fetch('https://api.open-meteo.com/v1/elevation?' + new URLSearchParams({ latitude: lls.map(q => q.lat.toFixed(6)).join(','), longitude: lls.map(q => q.lon.toFixed(6)).join(',') }));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    const z = j.elevation;
+    if (!Array.isArray(z) || z.length !== xy.length || z.some(v => !isFinite(v))) throw new Error('ข้อมูลไม่ครบ');
+    LY.demBusy = false;
+    mutate(L2 => { L2.dem = { pts: xy.map(([x, y], i) => [x, y, Math.round(z[i] * 10) / 10]), at: Date.now() }; });
+    LY.elev = true; lyDraw();
+    toast(`ได้ความสูง ${xy.length} จุดแล้ว`);
+  } catch (e) {
+    LY.demBusy = false; lyPanels();
+    toast('ดึงความสูงไม่สำเร็จ (ตรวจอินเทอร์เน็ต) — ' + (e.message || e));
+  }
 };
 
 // ---------- เมาส์/สัมผัส ----------
@@ -537,7 +754,7 @@ function lyDown(e) {
   }
   const hit = hitOf(e), L = getLayout(LY.plot);
   const d = { cx: e.clientX, cy: e.clientY, p: worldAt(svg, e.clientX, e.clientY), hit, moved: false, view: { ...LY.views[LY.plot] }, k: svg.getScreenCTM()?.a || 1 };
-  if (L && canEdit() && hit && (LY.tool === 'select') && (hit.k === 'tree' || hit.k === 'item' || hit.k === 'vertex')) {
+  if (L && canEdit() && hit && (LY.tool === 'select') && (hit.k === 'tree' || hit.k === 'item' || hit.k === 'level' || hit.k === 'vertex')) {
     d.drag = hit; d.snap = snapshot(L);
   }
   LY.down = d;
@@ -566,7 +783,7 @@ function lyMove(e) {
       const pipe = L.pipes.find(x => x.id === d.drag.id); if (!pipe) return;
       pipe.pts[d.drag.vi] = p; lyDraw();
     } else {
-      const o = (d.drag.k === 'tree' ? L.trees : L.items).find(x => x.id === d.drag.id); if (!o) return;
+      const o = (d.drag.k === 'tree' ? L.trees : d.drag.k === 'level' ? L.levels : L.items).find(x => x.id === d.drag.id); if (!o) return;
       o.x = p[0]; o.y = p[1];
       d.drag.el.setAttribute('transform', `translate(${p[0]} ${p[1]})`);
       if (LY.sel?.id === o.id) lyDrawOverlay();
@@ -613,6 +830,12 @@ function lyClick(p, hit) {
     if (L.trees.some(o => dist([o.x, o.y], q) < 0.3)) return;
     const n = L.trees.length + 1;
     mutate(L2 => { const tr = { id: uid(), x: q[0], y: q[1], label: String(n), state: 'ok' }; L2.trees.push(tr); LY.sel = { k: 'tree', id: tr.id }; });
+    return;
+  }
+  if (t === 'level') {
+    const L = curLayout(), q = snapPoint(L, p, false), z0 = elevAt(L, q[0], q[1]);
+    mutate(L2 => { const lv = { id: uid(), x: q[0], y: q[1], z: z0 != null ? +z0.toFixed(2) : null, label: '' }; L2.levels.push(lv); LY.sel = { k: 'level', id: lv.id }; });
+    setTimeout(() => { const i = document.getElementById('lyLevelZ'); if (i) { i.focus(); i.select(); } }, 30);
     return;
   }
   if (t.startsWith('item:')) {
